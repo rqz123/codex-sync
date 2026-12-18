@@ -326,6 +326,22 @@ function Get-FullPath([string]$Path) {
     return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 }
 
+function Get-ComparablePath([string]$Path) {
+    if (-not $Path) { return '' }
+    $value = $Path
+    if ($value.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+        $value = '\\' + $value.Substring(8)
+    } elseif ($value.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) {
+        $value = $value.Substring(4)
+    }
+    try { return ([IO.Path]::GetFullPath($value)).TrimEnd('\') }
+    catch { return $value.TrimEnd('\') }
+}
+
+function Test-SamePath([string]$A, [string]$B) {
+    return [string]::Equals((Get-ComparablePath $A), (Get-ComparablePath $B), [StringComparison]::OrdinalIgnoreCase)
+}
+
 function Write-Utf8Lines([string]$Path, [string[]]$Lines) {
     $text = if ($Lines -and $Lines.Count -gt 0) { ($Lines -join "`n") + "`n" } else { "" }
     [IO.File]::WriteAllText($Path, $text, $script:Utf8NoBom)
@@ -741,7 +757,8 @@ function Invoke-Export {
         if ($s.Storage -eq 'database') {
             $dbExport = Export-DbSession $CodexHome $outDir $s.Id
         }
-        if ($s.FullName -and $s.RelPath) {
+        $rolloutIncluded = [bool]($s.FullName -and $s.RelPath -and (Test-Path -LiteralPath $s.FullName))
+        if ($rolloutIncluded) {
             $dst = Join-Path (Join-Path $outDir $s.Root) $s.RelPath
             $parent = Split-Path -Parent $dst
             if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
@@ -763,8 +780,12 @@ function Invoke-Export {
             database_path = $(if ($dbExport) { $dbExport.RelativePath } else { $null })
             database_item_count = $(if ($dbExport) { $dbExport.ItemCount } else { $null })
             database_updated_at_ms = $(if ($dbExport) { $dbExport.UpdatedAtMs } else { $null })
+            rollout_included = $rolloutIncluded
         })
         $null = & $Log "  已导出: $($s.Title)  [$($s.Id)]"
+        if ($s.Storage -eq 'database' -and -not $rolloutIncluded) {
+            $null = & $Log "    警告：来源端缺少 rollout 文件；历史可以迁移，但该会话可能无法继续。"
+        }
     }
 
     if ($indexLines.Count -gt 0) {
@@ -772,7 +793,7 @@ function Invoke-Export {
     }
     $manifest = [PSCustomObject]@{
         tool           = 'codex-session-sync'
-        format_version = 3
+        format_version = 4
         source_host    = $env:COMPUTERNAME
         source_home    = $CodexHome
         exported_at    = (Get-Date).ToString('o')
@@ -833,6 +854,9 @@ function Get-ImportPlan([string]$PackageDir, [string]$CodexHome) {
         $src = $null
         $dst = $null
         $dbDir = $null
+        $existingThread = @()
+        $targetRolloutPath = $null
+        $needsRolloutRepair = $false
         if ($storage -eq 'database') {
             $id = [string](Get-JsonProp $s 'id')
             $dbRel = [string](Get-JsonProp $s 'database_path')
@@ -844,7 +868,7 @@ function Get-ImportPlan([string]$PackageDir, [string]$CodexHome) {
             } elseif (-not (Test-Path -LiteralPath $targetStateDb) -or -not (Test-Path -LiteralPath $targetHistoryDb)) {
                 $status = 'Missing'
             } else {
-                $existingThread = @(Invoke-SqliteQuery $targetStateDb 'SELECT updated_at, updated_at_ms FROM threads WHERE id = ?' @($id))
+                $existingThread = @(Invoke-SqliteQuery $targetStateDb 'SELECT updated_at, updated_at_ms, rollout_path FROM threads WHERE id = ?' @($id))
                 if ($existingThread.Count -eq 0) {
                     $status = 'New'
                 } else {
@@ -865,6 +889,13 @@ function Get-ImportPlan([string]$PackageDir, [string]$CodexHome) {
                 if (Test-Path -LiteralPath $candidate) {
                     $src = $candidate
                     $dst = Join-Path (Join-Path $CodexHome $root) $rel
+                    $targetRolloutPath = Get-FullPath $dst
+                    if (-not (Test-Path -LiteralPath $dst)) {
+                        $needsRolloutRepair = $true
+                    } elseif ($existingThread.Count -gt 0) {
+                        $storedRolloutPath = [string]$existingThread[0]['rollout_path']
+                        if (-not (Test-SamePath $storedRolloutPath $targetRolloutPath)) { $needsRolloutRepair = $true }
+                    }
                 }
             }
         } else {
@@ -893,6 +924,8 @@ function Get-ImportPlan([string]$PackageDir, [string]$CodexHome) {
             Dst     = $dst
             Storage = $storage
             DbDir   = $dbDir
+            TargetRolloutPath = $targetRolloutPath
+            NeedsRolloutRepair = $needsRolloutRepair
         }
     }
     return [PSCustomObject]@{ Manifest = $manifest; Items = @($items); PackageDir = $PackageDir; CodexHome = $CodexHome }
@@ -935,6 +968,7 @@ function Import-DbSession([object]$Item, [string]$CodexHome, [switch]$Replace) {
     $stateDb = Join-Path $CodexHome $script:StateDbName
     $historyDb = Join-Path $CodexHome $script:HistoryDbName
     $id = $Item.Id
+    $targetRolloutPath = [string](Get-JsonProp $Item 'TargetRolloutPath')
 
     $stateSql = New-Object 'System.Collections.Generic.List[string]'
     $stateParams = New-Object 'System.Collections.Generic.List[object[]]'
@@ -951,6 +985,11 @@ function Import-DbSession([object]$Item, [string]$CodexHome, [switch]$Replace) {
     }
     foreach ($table in $script:StateDbTables) {
         $rows = @(Read-DbPackageRows $Item.DbDir 'state' $table)
+        if ($table -eq 'threads' -and $targetRolloutPath) {
+            foreach ($row in $rows) {
+                if ($row.PSObject.Properties['rollout_path']) { $row.rollout_path = $targetRolloutPath }
+            }
+        }
         $ignore = @('projects', 'project_roots', 'thread_sections') -contains $table
         Add-DbInsertCommands $stateSql $stateParams $stateDb $table $rows -Ignore:$ignore
     }
@@ -1002,11 +1041,12 @@ function Invoke-Import {
     $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
     $backupDir = Join-Path $CodexHome "session-sync-backups\$stamp"
     $usedBackup = $false
-    $copied = 0; $skipped = 0; $replaced = 0; $problems = 0
+    $copied = 0; $skipped = 0; $replaced = 0; $repaired = 0; $problems = 0
     $differs = New-Object System.Collections.Generic.List[object]
 
     $databaseWrites = @($plan.Items | Where-Object {
-        $_.Storage -eq 'database' -and ($_.Status -eq 'New' -or ($_.Status -eq 'Differs' -and $Force))
+        $_.Storage -eq 'database' -and ($_.Status -eq 'New' -or ($_.Status -eq 'Differs' -and $Force) -or
+            ($_.Status -eq 'Same' -and $_.NeedsRolloutRepair))
     })
     if ($databaseWrites.Count -gt 0) {
         if (@(Get-CodexProcess).Count -gt 0) {
@@ -1019,9 +1059,9 @@ function Invoke-Import {
 
     foreach ($it in $plan.Items) {
         if ($it.Storage -eq 'database') {
-            if ($it.Status -eq 'New' -or ($it.Status -eq 'Differs' -and $Force)) {
-                Import-DbSession $it $CodexHome -Replace:($it.Status -eq 'Differs')
-                # 如包中附带 rollout，只在目标不存在或明确覆盖时复制；主内容仍来自增量数据库记录。
+            $repairSame = ($it.Status -eq 'Same' -and $it.NeedsRolloutRepair)
+            if ($it.Status -eq 'New' -or ($it.Status -eq 'Differs' -and $Force) -or $repairSame) {
+                # 先补齐 rollout，再写入/修复数据库路径，避免数据库指向尚未复制的文件。
                 if ($it.Src -and $it.Dst) {
                     $parent = Split-Path -Parent $it.Dst
                     if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
@@ -1035,10 +1075,18 @@ function Invoke-Import {
                         Copy-Item -LiteralPath $it.Src -Destination $it.Dst -Force
                     }
                 }
+                if ($repairSame) {
+                    [void](Invoke-SqliteExecute (Join-Path $CodexHome $script:StateDbName) `
+                        'UPDATE threads SET rollout_path = ? WHERE id = ?' @($it.TargetRolloutPath, $it.Id))
+                    $repaired++
+                    $null = & $Log "  已补齐 rollout 并修复路径: $($it.Title)"
+                } else {
+                    Import-DbSession $it $CodexHome -Replace:($it.Status -eq 'Differs')
+                }
                 if ($it.Status -eq 'Differs') {
                     $replaced++
                     $null = & $Log "  已覆盖数据库对话（整库备份已保存）: $($it.Title)"
-                } else {
+                } elseif ($it.Status -eq 'New') {
                     $copied++
                     $null = & $Log "  已增量导入数据库对话: $($it.Title)"
                 }
@@ -1120,7 +1168,7 @@ function Invoke-Import {
         Write-Utf8Lines $indexFile $merged.ToArray()
     }
 
-    $null = & $Log "导入完成！新导入 $copied 个 | 覆盖 $replaced 个 | 相同跳过 $skipped 个 | 内容不同未覆盖 $($differs.Count) 个 | 问题 $problems 个"
+    $null = & $Log "导入完成！新导入 $copied 个 | 覆盖 $replaced 个 | rollout 修复 $repaired 个 | 相同跳过 $skipped 个 | 内容不同未覆盖 $($differs.Count) 个 | 问题 $problems 个"
     $null = & $Log "索引新增 $added 行，合并后共 $($merged.Count) 行。"
     if ($usedBackup) { $null = & $Log "备份目录: $backupDir" }
     if ($differs.Count -gt 0) { $null = & $Log "提示：有 $($differs.Count) 个会话内容不同未覆盖，勾选「覆盖」或使用 -Force 可覆盖（旧文件会自动备份）。" }
@@ -1128,6 +1176,7 @@ function Invoke-Import {
     return [PSCustomObject]@{
         Copied     = $copied
         Replaced   = $replaced
+        Repaired   = $repaired
         Skipped    = $skipped
         Differs    = $differs.Count
         Problems   = $problems
@@ -1477,7 +1526,7 @@ function Invoke-UiImport {
         Update-UiImportPreview
         Import-UiSessions
         if (-not $ui.Quiet) {
-            $msg = "新导入 $($r.Copied) 个，覆盖 $($r.Replaced) 个，相同跳过 $($r.Skipped) 个，内容不同未覆盖 $($r.Differs) 个。`r`n索引新增 $($r.IndexAdded) 行。`r`n`r`n请重新启动 Codex 查看导入的会话。"
+            $msg = "新导入 $($r.Copied) 个，覆盖 $($r.Replaced) 个，rollout 修复 $($r.Repaired) 个，相同跳过 $($r.Skipped) 个，内容不同未覆盖 $($r.Differs) 个。`r`n索引新增 $($r.IndexAdded) 行。`r`n`r`n请重新启动 Codex 查看导入的会话。"
             [void][System.Windows.Forms.MessageBox]::Show($ui.Form, $msg, '导入完成', 'OK', 'Information')
         }
     } catch {

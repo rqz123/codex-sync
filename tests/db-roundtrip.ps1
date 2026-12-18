@@ -30,7 +30,18 @@ try {
     }
     $export = Invoke-Export @($session) $sourceHome (Join-Path $tempRoot 'exports') { param($message) }
     $manifest = Read-PackageManifest $export.OutDir
-    if ([int]$manifest.format_version -ne 3) { throw 'Expected package format version 3.' }
+    if ([int]$manifest.format_version -ne 4) { throw 'Expected package format version 4.' }
+
+    # Add a synthetic rollout to the package so path rewriting and repair can be tested
+    # without changing the real source CODEX_HOME used to obtain a representative thread.
+    $rolloutRel = "2020\01\01\rollout-test-$id.jsonl"
+    $packageRollout = Join-Path (Join-Path $export.OutDir 'sessions') $rolloutRel
+    New-Item -ItemType Directory -Path (Split-Path -Parent $packageRollout) -Force | Out-Null
+    Write-Utf8Lines $packageRollout @('{"type":"session_meta"}')
+    $manifest.sessions[0].root = 'sessions'
+    $manifest.sessions[0].rel_path = $rolloutRel
+    $manifest.sessions[0].rollout_included = $true
+    Write-Utf8Lines (Join-Path $export.OutDir 'manifest.json') @(($manifest | ConvertTo-Json -Depth 6))
 
     $targetHome = Join-Path $tempRoot 'target-home'
     New-Item -ItemType Directory -Path $targetHome -Force | Out-Null
@@ -39,12 +50,14 @@ try {
 
     $targetState = Join-Path $targetHome $script:StateDbName
     $targetHistory = Join-Path $targetHome $script:HistoryDbName
+    $targetRollout = Join-Path (Join-Path $targetHome 'sessions') $rolloutRel
     $unrelatedBefore = [int64](@(Invoke-SqliteQuery $targetState 'SELECT COUNT(*) AS n FROM threads WHERE id <> ?' @($id)))[0]['n']
     $sourceItems = [int64](@(Invoke-SqliteQuery $historyDb 'SELECT COUNT(*) AS n FROM thread_items WHERE thread_id = ?' @($id)))[0]['n']
 
     $item = [PSCustomObject]@{
         Id = $id
         DbDir = Join-Path (Join-Path $export.OutDir 'database') $id
+        TargetRolloutPath = $targetRollout
     }
     Import-DbSession $item $targetHome -Replace
 
@@ -93,6 +106,20 @@ try {
     if ($newThreadCount -ne 1 -or $newTargetItems -ne $sourceItems -or $newUnrelated -ne $unrelatedBefore) {
         throw 'Incremental import validation failed.'
     }
+    $importedRolloutPath = [string](@(Invoke-SqliteQuery $targetState 'SELECT rollout_path FROM threads WHERE id = ?' @($id)))[0]['rollout_path']
+    if (-not (Test-Path -LiteralPath $targetRollout) -or -not (Test-SamePath $importedRolloutPath $targetRollout)) {
+        throw 'Rollout copy or target path rewrite failed.'
+    }
+
+    Remove-Item -LiteralPath $targetRollout -Force
+    $repairPlan = Get-ImportPlan $export.OutDir $targetHome
+    if ($repairPlan.Items[0].Status -ne 'Same' -or -not $repairPlan.Items[0].NeedsRolloutRepair) {
+        throw 'Expected a same-session rollout repair plan.'
+    }
+    $repair = Invoke-Import $export.OutDir $targetHome -Log { param($message) }
+    if ($repair.Repaired -ne 1 -or -not (Test-Path -LiteralPath $targetRollout)) {
+        throw 'Same-session rollout repair failed.'
+    }
 
     # Desktop conversations may retain source=vscode; originator/thread_source are the reliable classifiers.
     [void](Invoke-SqliteExecute $targetState 'UPDATE threads SET source = ?, originator = ?, thread_source = ? WHERE id = ?' @('vscode', 'Codex Desktop', 'user', $id))
@@ -127,6 +154,7 @@ try {
         UnrelatedThreads = $newUnrelated
         FormatVersion = [int]$manifest.format_version
         IncrementalImport = $true
+        RolloutRepairPassed = $true
         LegacyV2Compatible = $true
         SourceFilterPassed = $true
     }

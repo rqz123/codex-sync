@@ -68,7 +68,7 @@ codex-sync\
     └── archived_sessions\     # 仅在勾选「包含已归档会话」并选中归档会话时出现
 ```
 
-格式版本为 3。数据库包记录源端 schema 版本、每个会话的更新时间和消息数。导入的是所选 thread 的行，不复制或替换 `state_5.sqlite` / `thread_history_1.sqlite` 整库。缺少 `storage` 字段的 v1/v2 旧包仍按 JSONL 包处理。
+格式版本为 4。数据库包记录源端 schema 版本、每个会话的更新时间、消息数及是否包含 rollout。导入的是所选 thread 的行，不复制或替换 `state_5.sqlite` / `thread_history_1.sqlite` 整库。缺少 `storage` 字段的 v1/v2 旧包仍按 JSONL 包处理。
 
 ---
 
@@ -141,6 +141,7 @@ powershell -ExecutionPolicy Bypass -File .\codex-session-sync.ps1 -Mode Import -
 ## 6. 导入的合并规则与备份
 
 * **数据库会话**：只把所选 thread 的行增量插入 PC-B 现有数据库，不迁移整库。涉及 `threads`、thread 附件/工具/读取状态/模型 ID，以及 history 的 items、turns、projection 等记录。
+* **rollout 文件与路径**：来源端存在 rollout 时随数据库会话一并打包；导入时复制到目标 `CODEX_HOME` 并把 `threads.rollout_path` 改写为目标路径。数据库内容已相同但目标文件缺失时，也会自动补齐并修复路径。来源端本身缺少 rollout 时会在导出日志中警告，此类会话可迁移历史，但可能无法继续。
 * **冲突**：目标没有 thread ID 时导入；更新时间和消息数一致时跳过；同 ID 但内容状态不同则默认跳过。只有 `-Force` / 界面勾选覆盖时才删除并重建该 thread 的相关记录。
 * **项目与分组依赖**：只在目标不存在时补充，使用 `INSERT OR IGNORE`，不覆盖 PC-B 已有项目或分组配置。
 * **旧式会话文件**：继续支持 v1/v2 JSONL 包；新文件复制、相同文件跳过、不同文件默认不覆盖。
