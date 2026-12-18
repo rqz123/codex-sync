@@ -64,6 +64,7 @@ $script:DefaultLog = { param($m) Write-Host $m }
 $script:StateDbName = 'state_5.sqlite'
 $script:HistoryDbName = 'thread_history_1.sqlite'
 $script:SqliteReadSnapshots = @{}
+$script:ZstdLibraryPath = $null
 $script:StateDbTables = @(
     'projects', 'project_roots', 'thread_sections', 'threads', 'thread_attachments',
     'thread_dynamic_tools', 'thread_read_receipts', 'thread_spawn_edges', 'session_model_ids'
@@ -318,6 +319,82 @@ public static class CodexSyncSqlite
 }
 '@
 
+$script:ZstdNativeSource = @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+
+public static class CodexSyncZstd
+{
+    private const ulong CONTENT_SIZE_ERROR = ulong.MaxValue;
+    private const ulong CONTENT_SIZE_UNKNOWN = ulong.MaxValue - 1;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr LoadLibrary(string path);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern IntPtr GetProcAddress(IntPtr module, string name);
+    [DllImport("kernel32.dll")]
+    private static extern bool FreeLibrary(IntPtr module);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate ulong GetFrameContentSizeDelegate(IntPtr source, UIntPtr sourceSize);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate ulong DecompressBoundDelegate(IntPtr source, UIntPtr sourceSize);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate UIntPtr DecompressDelegate(IntPtr destination, UIntPtr capacity, IntPtr source, UIntPtr sourceSize);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate uint IsErrorDelegate(UIntPtr code);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr GetErrorNameDelegate(UIntPtr code);
+
+    private static T Function<T>(IntPtr module, string name) where T : class
+    {
+        IntPtr pointer = GetProcAddress(module, name);
+        if (pointer == IntPtr.Zero) throw new InvalidOperationException("libzstd is missing " + name);
+        return Marshal.GetDelegateForFunctionPointer(pointer, typeof(T)) as T;
+    }
+
+    public static void DecompressFile(string libraryPath, string inputPath, string outputPath)
+    {
+        IntPtr module = LoadLibrary(libraryPath);
+        if (module == IntPtr.Zero) throw new InvalidOperationException("Unable to load libzstd: " + libraryPath);
+        IntPtr sourcePointer = IntPtr.Zero;
+        IntPtr destinationPointer = IntPtr.Zero;
+        try
+        {
+            byte[] source = File.ReadAllBytes(inputPath);
+            sourcePointer = Marshal.AllocHGlobal(source.Length);
+            Marshal.Copy(source, 0, sourcePointer, source.Length);
+            var getSize = Function<GetFrameContentSizeDelegate>(module, "ZSTD_getFrameContentSize");
+            var bound = Function<DecompressBoundDelegate>(module, "ZSTD_decompressBound");
+            var decompress = Function<DecompressDelegate>(module, "ZSTD_decompress");
+            var isError = Function<IsErrorDelegate>(module, "ZSTD_isError");
+            var errorName = Function<GetErrorNameDelegate>(module, "ZSTD_getErrorName");
+
+            ulong size = getSize(sourcePointer, new UIntPtr((uint)source.Length));
+            if (size == CONTENT_SIZE_ERROR) throw new InvalidDataException("Invalid Zstandard frame: " + inputPath);
+            if (size == CONTENT_SIZE_UNKNOWN) size = bound(sourcePointer, new UIntPtr((uint)source.Length));
+            if (size == 0 || size > int.MaxValue) throw new InvalidDataException("Unsupported decompressed size: " + size);
+            destinationPointer = Marshal.AllocHGlobal((int)size);
+            UIntPtr result = decompress(destinationPointer, new UIntPtr(size), sourcePointer, new UIntPtr((uint)source.Length));
+            if (isError(result) != 0)
+                throw new InvalidDataException(Marshal.PtrToStringAnsi(errorName(result)));
+            ulong actual = result.ToUInt64();
+            if (actual > int.MaxValue) throw new InvalidDataException("Decompressed output is too large");
+            byte[] output = new byte[(int)actual];
+            Marshal.Copy(destinationPointer, output, 0, output.Length);
+            File.WriteAllBytes(outputPath, output);
+        }
+        finally
+        {
+            if (destinationPointer != IntPtr.Zero) Marshal.FreeHGlobal(destinationPointer);
+            if (sourcePointer != IntPtr.Zero) Marshal.FreeHGlobal(sourcePointer);
+            FreeLibrary(module);
+        }
+    }
+}
+'@
+
 # ---------------------------------------------------------------------------
 # 通用工具函数
 # ---------------------------------------------------------------------------
@@ -340,6 +417,38 @@ function Get-ComparablePath([string]$Path) {
 
 function Test-SamePath([string]$A, [string]$B) {
     return [string]::Equals((Get-ComparablePath $A), (Get-ComparablePath $B), [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-RolloutPackageLocation([string]$CodexHome, [string]$StoredPath, [bool]$Archived, [string]$BackupFileName) {
+    $normal = Get-ComparablePath $StoredPath
+    foreach ($root in $script:SessionRoots) {
+        $rootPath = Get-ComparablePath (Join-Path $CodexHome $root)
+        $prefix = $rootPath.TrimEnd('\') + '\'
+        if ($normal.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            $rel = $normal.Substring($prefix.Length)
+            if ($rel -and -not [IO.Path]::IsPathRooted($rel) -and $rel -notmatch '(^|[\\/])\.\.([\\/]|$)' -and $rel -match '\.jsonl$') {
+                return [PSCustomObject]@{ Root = $root; RelPath = $rel }
+            }
+        }
+    }
+
+    # 兼容数据库中仍保存另一台电脑 CODEX_HOME 的绝对路径。
+    if ($normal -match '(?i)[\\/](sessions|archived_sessions)[\\/](.+\.jsonl)$') {
+        $root = $Matches[1].ToLower()
+        $rel = $Matches[2]
+        if ($rel -and $rel -notmatch '(^|[\\/])\.\.([\\/]|$)') {
+            return [PSCustomObject]@{ Root = $root; RelPath = $rel }
+        }
+    }
+
+    # 最后根据 rollout 文件名中的日期恢复标准 sessions\YYYY\MM\DD 路径。
+    $name = $BackupFileName -replace '\.(bak|zst)$', ''
+    if ($name -notmatch '\.jsonl$') { return $null }
+    if ($Archived) { return [PSCustomObject]@{ Root = 'archived_sessions'; RelPath = $name } }
+    if ($name -match '^rollout-(\d{4})-(\d{2})-(\d{2})T') {
+        return [PSCustomObject]@{ Root = 'sessions'; RelPath = (Join-Path (Join-Path (Join-Path $Matches[1] $Matches[2]) $Matches[3]) $name) }
+    }
+    return $null
 }
 
 function Write-Utf8Lines([string]$Path, [string[]]$Lines) {
@@ -372,6 +481,27 @@ function Initialize-SqliteNative {
     if (-not ('CodexSyncSqlite' -as [type])) {
         Add-Type -TypeDefinition $script:SqliteNativeSource
     }
+}
+
+function Get-ZstdLibraryPath {
+    if ($script:ZstdLibraryPath -and (Test-Path -LiteralPath $script:ZstdLibraryPath)) { return $script:ZstdLibraryPath }
+    $packages = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'OpenAI.CodexPrimaryRuntime*' } | Sort-Object Version -Descending)
+    foreach ($package in $packages) {
+        foreach ($rel in @('dependencies\native\git\ucrt64\bin\libzstd.dll', 'dependencies\native\poppler\Library\bin\libzstd.dll')) {
+            $candidate = Join-Path $package.InstallLocation $rel
+            if (Test-Path -LiteralPath $candidate) {
+                $script:ZstdLibraryPath = $candidate
+                return $candidate
+            }
+        }
+    }
+    throw '没有找到 Codex Runtime 自带的 libzstd.dll，无法恢复 .jsonl.zst rollout。'
+}
+
+function Expand-ZstdRollout([string]$Source, [string]$Destination) {
+    if (-not ('CodexSyncZstd' -as [type])) { Add-Type -TypeDefinition $script:ZstdNativeSource }
+    $library = Get-ZstdLibraryPath
+    [CodexSyncZstd]::DecompressFile($library, (Get-FullPath $Source), (Get-FullPath $Destination))
 }
 
 function Invoke-SqliteQuery([string]$Path, [string]$Sql, [object[]]$Parameters = @()) {
@@ -515,6 +645,8 @@ function Get-SessionList([string]$CodexHome, [switch]$IncludeArchived) {
     $CodexHome = Get-FullPath $CodexHome
     $indexMap = Read-IndexMap (Join-Path $CodexHome 'session_index.jsonl')
     $fileMap = @{}
+    $recoveryMap = @{}
+    $zstdMap = @{}
     foreach ($root in $script:SessionRoots) {
         $rootDir = Join-Path $CodexHome $root
         if (-not (Test-Path -LiteralPath $rootDir)) { continue }
@@ -530,6 +662,24 @@ function Get-SessionList([string]$CodexHome, [switch]$IncludeArchived) {
                 Root       = $root
                 RelPath    = $f.FullName.Substring($rootFull.Length).TrimStart('\')
                 Archived   = ($root -eq 'archived_sessions')
+            }
+        }
+        foreach ($f in Get-ChildItem -LiteralPath $rootFull -Recurse -File -Filter '*.jsonl.zst') {
+            if ($f.Name -notmatch '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl\.zst$') { continue }
+            $id = $Matches[1].ToLower()
+            if (-not $zstdMap.ContainsKey($id) -or $f.LastWriteTime -gt $zstdMap[$id].File.LastWriteTime) {
+                $zstdMap[$id] = [PSCustomObject]@{ File = $f; Root = $root; Archived = ($root -eq 'archived_sessions') }
+            }
+        }
+    }
+    $cwdBackupDir = Join-Path $CodexHome 'sessions\_cwd_backup'
+    if (Test-Path -LiteralPath $cwdBackupDir) {
+        foreach ($f in Get-ChildItem -LiteralPath $cwdBackupDir -Recurse -File -Filter '*.jsonl.bak') {
+            $meta = Get-SessionMeta $f.FullName
+            if (-not $meta.Id) { continue }
+            $id = $meta.Id.ToLower()
+            if (-not $recoveryMap.ContainsKey($id) -or $f.LastWriteTime -gt $recoveryMap[$id].File.LastWriteTime) {
+                $recoveryMap[$id] = [PSCustomObject]@{ File = $f; Meta = $meta }
             }
         }
     }
@@ -557,6 +707,34 @@ function Get-SessionList([string]$CodexHome, [switch]$IncludeArchived) {
             if ($archived -and -not $IncludeArchived) { continue }
             [void]$dbIds.Add($id)
             $fileInfo = if ($fileMap.ContainsKey($id)) { $fileMap[$id] } else { $null }
+            if (-not $fileInfo -and $recoveryMap.ContainsKey($id)) {
+                $recovery = $recoveryMap[$id]
+                $location = Get-RolloutPackageLocation $CodexHome ([string]$row['rollout_path']) $archived $recovery.File.Name
+                if ($location) {
+                    $fileInfo = [PSCustomObject]@{
+                        File       = $recovery.File
+                        Meta       = $recovery.Meta
+                        Root       = $location.Root
+                        RelPath    = $location.RelPath
+                        Archived   = $archived
+                        Recovered  = $true
+                    }
+                }
+            }
+            if (-not $fileInfo -and $zstdMap.ContainsKey($id)) {
+                $compressed = $zstdMap[$id]
+                $location = Get-RolloutPackageLocation $CodexHome ([string]$row['rollout_path']) $archived $compressed.File.Name
+                if ($location) {
+                    $fileInfo = [PSCustomObject]@{
+                        File       = $compressed.File
+                        Meta       = $null
+                        Root       = $location.Root
+                        RelPath    = $location.RelPath
+                        Archived   = $archived
+                        Compressed = $true
+                    }
+                }
+            }
             $title = [string]$row['name']
             if (-not $title -and $indexMap.ContainsKey($id)) { $title = $indexMap[$id].Title }
             if (-not $title) { $title = [string]$row['title'] }
@@ -582,6 +760,7 @@ function Get-SessionList([string]$CodexHome, [switch]$IncludeArchived) {
                 ThreadSource = $threadSource
                 Originator  = $originator
                 HasRollout  = [bool]$fileInfo
+                RolloutSource = $(if ($fileInfo -and (Get-JsonProp $fileInfo 'Recovered')) { 'cwd_backup' } elseif ($fileInfo -and (Get-JsonProp $fileInfo 'Compressed')) { 'zstd' } elseif ($fileInfo) { 'rollout' } else { 'missing' })
                 HasDatabase = $true
             })
         }
@@ -615,6 +794,7 @@ function Get-SessionList([string]$CodexHome, [switch]$IncludeArchived) {
             ThreadSource = ''
             Originator  = ''
             HasRollout  = $true
+            RolloutSource = 'rollout'
             HasDatabase = $false
         })
     }
@@ -762,7 +942,15 @@ function Invoke-Export {
             $dst = Join-Path (Join-Path $outDir $s.Root) $s.RelPath
             $parent = Split-Path -Parent $dst
             if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-            Copy-Item -LiteralPath $s.FullName -Destination $dst -Force
+            if ((Get-JsonProp $s 'RolloutSource') -eq 'zstd') {
+                Expand-ZstdRollout $s.FullName $dst
+                $expandedMeta = Get-SessionMeta $dst
+                if (-not $expandedMeta.Id -or $expandedMeta.Id -ine $s.Id) {
+                    throw "解压后的 rollout 会话 ID 不匹配: $($s.Id)"
+                }
+            } else {
+                Copy-Item -LiteralPath $s.FullName -Destination $dst -Force
+            }
         }
 
         if ($s.Id -and $indexMap.ContainsKey($s.Id)) {
@@ -781,8 +969,15 @@ function Invoke-Export {
             database_item_count = $(if ($dbExport) { $dbExport.ItemCount } else { $null })
             database_updated_at_ms = $(if ($dbExport) { $dbExport.UpdatedAtMs } else { $null })
             rollout_included = $rolloutIncluded
+            rollout_source = $(if ($rolloutIncluded) { [string](Get-JsonProp $s 'RolloutSource') } else { 'missing' })
         })
         $null = & $Log "  已导出: $($s.Title)  [$($s.Id)]"
+        if ($rolloutIncluded -and (Get-JsonProp $s 'RolloutSource') -eq 'cwd_backup') {
+            $null = & $Log "    已从 _cwd_backup 恢复缺失的 rollout。"
+        }
+        if ($rolloutIncluded -and (Get-JsonProp $s 'RolloutSource') -eq 'zstd') {
+            $null = & $Log "    已从 .jsonl.zst 解压恢复缺失的 rollout。"
+        }
         if ($s.Storage -eq 'database' -and -not $rolloutIncluded) {
             $null = & $Log "    警告：来源端缺少 rollout 文件；历史可以迁移，但该会话可能无法继续。"
         }

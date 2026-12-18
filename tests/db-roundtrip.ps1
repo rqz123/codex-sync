@@ -132,6 +132,17 @@ try {
         throw "Desktop source filtering failed; visible $($visible.Count), invalid $($invalidVisible.Count)."
     }
 
+    Remove-Item -LiteralPath $targetRollout -Force
+    $cwdBackup = Join-Path $targetHome ("sessions\_cwd_backup\" + ([IO.Path]::GetFileName($targetRollout)) + '.bak')
+    New-Item -ItemType Directory -Path (Split-Path -Parent $cwdBackup) -Force | Out-Null
+    $backupMeta = [ordered]@{ type = 'session_meta'; payload = [ordered]@{ id = $id; cwd = 'C:\test' } }
+    Write-Utf8Lines $cwdBackup @(($backupMeta | ConvertTo-Json -Compress -Depth 4), '{"type":"event_msg"}')
+    $recoveredSession = @(Get-SessionList $targetHome -IncludeArchived | Where-Object Id -eq $id)
+    if ($recoveredSession.Count -ne 1 -or $recoveredSession[0].RolloutSource -ne 'cwd_backup' -or
+        $recoveredSession[0].RelPath -ne $rolloutRel -or -not (Test-SamePath $recoveredSession[0].FullName $cwdBackup)) {
+        throw 'CWD backup rollout recovery discovery failed.'
+    }
+
     $legacyPackage = Join-Path $tempRoot 'legacy-v2-package'
     $legacyRel = '2020\01\01\rollout-legacy.jsonl'
     $legacySource = Join-Path (Join-Path $legacyPackage 'sessions') $legacyRel
@@ -155,6 +166,7 @@ try {
         FormatVersion = [int]$manifest.format_version
         IncrementalImport = $true
         RolloutRepairPassed = $true
+        CwdBackupRecoveryPassed = $true
         LegacyV2Compatible = $true
         SourceFilterPassed = $true
     }
